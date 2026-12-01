@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import io
 import json
+import logging
 import math
 import os
 from pathlib import Path
@@ -25,6 +26,34 @@ UPLOAD_LOCK = threading.Lock()
 SONG_PATH = re.compile(r"/songs/([0-9a-f]{64})/(chart|audio)")
 SONG_DELETE_PATH = re.compile(r"/songs/([0-9a-f]{64})")
 SILENCE_EVENT = re.compile(r"silence_(start|end):\s*(-?\d+(?:\.\d+)?(?:e[+-]?\d+)?)", re.I)
+AUDIO_PROCESS_TIMEOUT = 20
+
+
+def audio_processing_error(error):
+    """Do not report a server timeout or missing decoder as a malformed user file."""
+    detail = ""
+    if isinstance(error, subprocess.TimeoutExpired):
+        code, status = "AUDIO_TIMEOUT", 503
+        message = "서버의 음원 분석 시간이 초과됐어요. 잠시 후 다시 시도해 주세요."
+    elif isinstance(error, (ImportError, OSError, RuntimeError)):
+        code, status = "AUDIO_PROCESSOR_UNAVAILABLE", 503
+        message = "서버의 음원 처리 도구를 실행할 수 없어요. 서버 설정을 확인해 주세요."
+    elif isinstance(error, subprocess.CalledProcessError):
+        code, status = "AUDIO_DECODE_FAILED", 400
+        message = "서버에서 음원을 디코딩하지 못했어요. 오류 코드 AUDIO_DECODE_FAILED로 서버 로그를 확인해 주세요."
+        if error.returncode < 0:
+            code, status = "AUDIO_PROCESS_INTERRUPTED", 503
+            message = "서버의 음원 처리 작업이 중단됐어요. 잠시 후 다시 시도해 주세요."
+        detail = error.stderr or b""
+        if isinstance(detail, bytes):
+            detail = detail.decode("utf-8", errors="replace")
+        detail = detail[-2000:].replace("\r", " ").replace("\n", " | ")
+    else:
+        code, status = "AUDIO_ANALYSIS_FAILED", 503
+        message = "서버에서 무음 구간을 분석하지 못했어요. 서버 로그를 확인해 주세요."
+    logging.warning("SONG_AUDIO_FAILURE code=%s exception=%s exit=%s detail=%s",
+                    code, type(error).__name__, getattr(error, "returncode", "-"), detail)
+    return status, {"error": message, "errorCode": code}
 
 
 def catalog_directory():
@@ -47,7 +76,7 @@ def prepare_audio(audio, extension, duration):
     ffmpeg = [get_ffmpeg_exe(), "-nostdin", "-hide_banner", "-i", "pipe:0", "-map", "0:a:0"]
     scan = subprocess.run(
         ffmpeg + ["-af", "silencedetect=n=-50dB:d=0.12", "-t", "360.5", "-f", "null", "-"],
-        input=audio, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, check=True, timeout=12,
+        input=audio, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, check=True, timeout=AUDIO_PROCESS_TIMEOUT,
     )
     audible = []
     cursor = 0.0
@@ -77,7 +106,7 @@ def prepare_audio(audio, extension, duration):
         subprocess.run(
             ffmpeg + ["-ss", f"{start:.6f}", "-t", f"{end - start:.6f}", "-vn",
                       "-c:a", "libmp3lame", "-b:a", "192k", str(output)],
-            input=audio, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, check=True, timeout=12,
+            input=audio, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, check=True, timeout=AUDIO_PROCESS_TIMEOUT,
         )
         trimmed = output.read_bytes()
     trimmed_duration = read_duration(trimmed, "mp3")
@@ -199,9 +228,8 @@ def register(environ, reserve_request):
             return 400, {"error": "30초 이상 6분 이하인 음원을 선택해 주세요."}
         try:
             audio, extension, duration, audible = prepare_audio(audio, extension, duration)
-        except (OSError, ValueError, subprocess.SubprocessError) as error:
-            server.diagnostic_failure(error)
-            return 400, {"error": "음원의 무음 구간을 분석할 수 없어요. 파일 형식을 확인해 주세요."}
+        except (ImportError, OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+            return audio_processing_error(error)
         duration = round(duration, 4)
         if duration < 30:
             return 400, {"error": "앞뒤 무음을 제외한 음원이 30초 이상이어야 해요."}
