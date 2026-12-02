@@ -11,6 +11,7 @@ import urllib.error
 import server
 import online_lobby
 import online_songs
+import diagnostic_reports
 
 LIMIT_LOCK = threading.Lock()
 RECENT = collections.deque()
@@ -55,6 +56,8 @@ def application(environ, start_response):
         return [body]
     path = environ.get("PATH_INFO", "")
     method = environ.get("REQUEST_METHOD", "")
+    if path == "/reports" or path == "/admin/reports" or path.startswith("/admin/reports/"):
+        return diagnostic_reports.application(environ, reply)
     if path == "/admin/ai-usage":
         if method != "GET":
             return reply(405, {"error": "GET required"})
@@ -75,7 +78,7 @@ def application(environ, start_response):
         return reply(*online_lobby.dispatch(path, environ.get("CONTENT_LENGTH"), environ["wsgi.input"]))
     if path == "/health" and method == "GET":
         return reply(200 if os.environ.get("GEMINI_API_KEY") else 503,
-                     {"ready": bool(os.environ.get("GEMINI_API_KEY")), "protocol": server.PROTOCOL, "diagnosticsVersion": 1})
+                     {"ready": bool(os.environ.get("GEMINI_API_KEY")), "protocol": server.PROTOCOL, "diagnosticsVersion": 1, "reportIntakeVersion": 1})
     if path != "/analyze":
         return reply(404, {"error": "Not found"})
     if method != "POST":

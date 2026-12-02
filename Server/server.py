@@ -151,6 +151,9 @@ def validate_stats(data):
         raise ValueError("Invalid next stage")
     if not number(data.get("durationSeconds"), 5, 600) or not number(data.get("bpm"), 30, 300):
         raise ValueError("Invalid song context")
+    input_layout = data.get("inputLayout", "keyboard")
+    if input_layout not in ("keyboard", "two_thumbs"):
+        raise ValueError("Invalid input layout")
     rounds = data.get("rounds", [])
     if not isinstance(rounds, list) or len(rounds) > 20:
         raise ValueError("Invalid round count")
@@ -177,7 +180,7 @@ def validate_stats(data):
         if type(variety) is not int or not 0 <= variety <= 3: raise ValueError("Invalid previous rhythm variety")
         clean["rhythmVariety"] = variety
         cleaned_rounds.append(clean)
-    return {"phase": data["phase"], "nextStage": stage, "durationSeconds": data["durationSeconds"],
+    return {"phase": data["phase"], "inputLayout": input_layout, "nextStage": stage, "durationSeconds": data["durationSeconds"],
         "bpm": data["bpm"], "stats": validate_rows(data.get("stats")), "rounds": cleaned_rounds,
         "input": validate_input(data.get("input")),
         "judgements": validate_judgements(data.get("judgements"), sum(row["count"] for row in data["stats"]))}
@@ -321,12 +324,23 @@ def fetch_plan(clean, key):
     schema = {"type": "OBJECT", "properties": properties, "required": list(properties)}
     low, high = TARGETS[clean["nextStage"]]
     prompt = ("You are the sole difficulty designer of a four-key rhythm game. Review ALL skill summaries and per-round records. "
+              "Respect inputLayout on EVERY request, including later AI-adapted phases. "
+              "For two_thumbs the player uses two thumbs: lanes 0/1 are the left thumb and lanes 2/3 the right thumb. "
+              "Prefer alternating hands for fast taps and keep quick same-thumb movements small. "
+              "A chord needs one lane from each half; never require three or four simultaneous contacts. "
+              "A held thumb cannot tap another lane until release; with two holds, add no other contact. "
+              "Use measured lane statistics for coaching but never force repeated awkward same-side chords or holds plus same-side taps. "
+              "The client preserves the canonical note count and per-note score budget while remapping for two thumbs; never lower maximum score or change score rules as mobile assistance. "
+              "Keyboard charts keep their existing layout rules. "
               "You must choose actual next-stage chart parameters based on observed ability, previous settings, energy and timing errors. "
               f"INTERNAL ONLY: aim for final escape ENERGY {low} to {high}, not note accuracy. "
               "Energy starts at 30. Judgements are PERFECT/GREAT/GOOD/BAD/MISS; their energy changes are +5/+3/+1/-3/-6, clamped 0..100. Clear threshold is always 60. "
               "All stages use absolute timing windows PERFECT<=46ms, GREAT<=83ms, GOOD<=118ms, BAD<=148ms, otherwise MISS. These are rounded means of normalized osu!mania OD5, StepMania default and Quaver Standard windows. The visible judgement band highlights PERFECT and GREAT only, up to 83ms; GOOD and BAD remain valid outside the highlight. Do not tighten timing windows for the final stage; adjust chart parameters instead. "
               "judgements arrays use [PERFECT,GREAT,GOOD,BAD,MISS] counts. BAD and MISS break combo and are not successes; only the first three are successes. "
               "Scores are +100/+90/+70/+30/-30 for those grades, floored at zero. Use the full grade distribution when available. "
+              "Hold release leniency is 230ms before the tail, capped at half the hold duration for short holds. "
+              "An accepted early release preserves the head judgement, not an extra judgement; holding through the tail also completes normally. "
+              "Only releases earlier than this allowance count as early-release failures. Do not coach accepted releases as mistakes. "
               "Use the observed grade shares plus upcoming duration/BPM to estimate energy. Never alter the gauge or score. "
               "If previous energy is higher than next target, increase challenge; if clearly lower, ease it. Use all rounds and all skills, with recent performance weighted more. "
               "Choose 1 or 2 observed skills to introduce first; all generated notes are Tap or Hold; simultaneous and repeated taps are rhythmic patterns, not separate note types. "
@@ -395,7 +409,9 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(payload)
 
     def do_GET(self):
-        if self.path == "/songs" or self.path.startswith("/songs/"):
+        if self.path.split("?", 1)[0] == "/admin/reports" or self.path.startswith("/admin/reports/"):
+            self.serve_diagnostic_reports("GET")
+        elif self.path == "/songs" or self.path.startswith("/songs/"):
             self.serve_online_songs("GET")
         elif self.path == "/health":
             self.reply(200, {"ready": bool(os.environ.get("GEMINI_API_KEY")), "model": MODEL, "protocol": PROTOCOL,
@@ -404,6 +420,9 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(404, {"error": "Not found"})
 
     def do_POST(self):
+        if self.path == "/reports":
+            self.serve_diagnostic_reports("POST")
+            return
         if self.path == "/songs":
             self.serve_online_songs("POST")
             return
@@ -433,6 +452,18 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(503, diagnostic_failure(error))
         except Exception as error:
             self.reply(503, diagnostic_failure(error))
+
+    def serve_diagnostic_reports(self, method):
+        import diagnostic_reports
+        path, _, query = self.path.partition("?")
+        environ = {"PATH_INFO": path, "QUERY_STRING": query, "REQUEST_METHOD": method,
+                   "wsgi.input": self.rfile, "CONTENT_LENGTH": self.headers.get("Content-Length"),
+                   "CONTENT_TYPE": self.headers.get("Content-Type", ""),
+                   "HTTP_AUTHORIZATION": self.headers.get("Authorization", "")}
+        def reply(code, payload):
+            self.reply(code, payload)
+            return []
+        diagnostic_reports.application(environ, reply)
 
     def serve_online_songs(self, method):
         import online_songs
